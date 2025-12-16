@@ -90,29 +90,120 @@ class InvoiceModal(discord.ui.Modal, title="Create Invoice"):
         await interaction.response.send_message("Please confirm the invoice details:", embed=embed, view=view)
 
 
+class AutoAddressInvoiceModal(discord.ui.Modal, title="Create Invoice (Auto Address)"):
+    """Invoice modal that uses auto-generated unique receiving addresses."""
+    recipient_name = discord.ui.TextInput(
+        label="Recipient Name",
+        placeholder="Company or person name",
+        required=True,
+        max_length=100
+    )
+    description = discord.ui.TextInput(
+        label="Description",
+        placeholder="What is this invoice for?",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        max_length=500
+    )
+    amount = discord.ui.TextInput(
+        label="Amount (USDC)",
+        placeholder="e.g., 100.50",
+        required=True,
+        max_length=20
+    )
+
+    def __init__(self, network: str, prefill: Optional[dict] = None):
+        super().__init__()
+        self.network = network
+        if prefill:
+            self.recipient_name.default = prefill.get("recipient_name", "")
+            self.description.default = prefill.get("description", "")
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            amount_value = float(str(self.amount).replace(",", "").strip())
+            if amount_value <= 0:
+                await interaction.response.send_message("Amount must be greater than 0.", ephemeral=True)
+                return
+        except ValueError:
+            await interaction.response.send_message("Invalid amount. Please enter a valid number.", ephemeral=True)
+            return
+
+        await interaction.response.defer()
+        
+        async with aiohttp.ClientSession() as session:
+            params = {
+                "creator_id": str(interaction.user.id),
+                "recipient_name": str(self.recipient_name),
+                "description": str(self.description),
+                "amount": amount_value,
+                "network": self.network
+            }
+            async with session.post(f"{API_BASE_URL}/invoices/create-with-address", params=params) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    invoice = data["invoice"]
+                    payment_info = data["payment_info"]
+                    
+                    async with session.get(f"{API_BASE_URL}/invoices/{invoice['id']}/qr") as qr_resp:
+                        if qr_resp.status == 200:
+                            qr_data = await qr_resp.json()
+                            qr_bytes = base64.b64decode(qr_data["qr_code"])
+                            qr_file = discord.File(io.BytesIO(qr_bytes), filename="payment_qr.png")
+                            
+                            embed = discord.Embed(
+                                title="Invoice Created - Payment Required",
+                                description=f"**{str(self.recipient_name)}**\n{str(self.description)}",
+                                color=discord.Color.blue()
+                            )
+                            embed.add_field(name="Amount", value=f"**{amount_value} USDC**", inline=True)
+                            embed.add_field(name="Network", value=payment_info["network"], inline=True)
+                            embed.add_field(name="Token", value=payment_info["token"], inline=True)
+                            embed.add_field(name="Receiving Address", value=f"`{payment_info['receiving_address']}`", inline=False)
+                            embed.add_field(name="USDC Contract", value=f"`{payment_info['usdc_contract']}`", inline=False)
+                            
+                            if invoice.get("solana_owner_address"):
+                                embed.add_field(name="Solana Owner (for reference)", value=f"`{invoice['solana_owner_address']}`", inline=False)
+                            
+                            embed.set_image(url="attachment://payment_qr.png")
+                            embed.set_footer(text=f"Invoice ID: {invoice['id']} | Unique address generated for this invoice")
+                            
+                            payment_view = PaymentCheckView(invoice["id"])
+                            await interaction.followup.send(embed=embed, file=qr_file, view=payment_view)
+                        else:
+                            await interaction.followup.send("Invoice created but error getting QR code.", ephemeral=True)
+                else:
+                    error = await resp.json()
+                    await interaction.followup.send(f"Error creating invoice: {error.get('detail', 'Unknown error')}", ephemeral=True)
+
+
 class NetworkSelect(discord.ui.Select):
-    def __init__(self, prefill: Optional[dict] = None):
+    def __init__(self, prefill: Optional[dict] = None, use_auto_address: bool = True):
         options = [
             discord.SelectOption(label="Solana", value="solana", description="Solana blockchain"),
             discord.SelectOption(label="Polygon", value="polygon", description="Polygon blockchain"),
         ]
         super().__init__(placeholder="Select blockchain network...", options=options)
         self.prefill = prefill
+        self.use_auto_address = use_auto_address
 
     async def callback(self, interaction: discord.Interaction):
         network = self.values[0]
-        modal = InvoiceModal(network=network, prefill=self.prefill)
+        if self.use_auto_address:
+            modal = AutoAddressInvoiceModal(network=network, prefill=self.prefill)
+        else:
+            modal = InvoiceModal(network=network, prefill=self.prefill)
         await interaction.response.send_modal(modal)
 
 
 class NetworkSelectView(discord.ui.View):
-    def __init__(self, prefill: Optional[dict] = None):
+    def __init__(self, prefill: Optional[dict] = None, use_auto_address: bool = True):
         super().__init__(timeout=300)
-        self.add_item(NetworkSelect(prefill=prefill))
+        self.add_item(NetworkSelect(prefill=prefill, use_auto_address=use_auto_address))
 
 
 class HistorySelect(discord.ui.Select):
-    def __init__(self, history_items: List[dict]):
+    def __init__(self, history_items: List[dict], use_auto_address: bool = True):
         options = []
         for i, item in enumerate(history_items[:25]):
             label = f"{item['recipient_name'][:50]}"
@@ -121,10 +212,11 @@ class HistorySelect(discord.ui.Select):
         options.append(discord.SelectOption(label="Create New Invoice", value="new", description="Start fresh"))
         super().__init__(placeholder="Select from history or create new...", options=options)
         self.history_items = history_items
+        self.use_auto_address = use_auto_address
 
     async def callback(self, interaction: discord.Interaction):
         if self.values[0] == "new":
-            view = NetworkSelectView()
+            view = NetworkSelectView(use_auto_address=self.use_auto_address)
             await interaction.response.send_message(
                 "Starting new invoice creation.\n\nPlease select the **blockchain network**:",
                 view=view,
@@ -135,16 +227,19 @@ class HistorySelect(discord.ui.Select):
             item = self.history_items[idx]
             prefill = {
                 "recipient_name": item["recipient_name"],
-                "receiving_address": item["receiving_address"]
             }
-            modal = InvoiceModal(network=item["network"], prefill=prefill)
+            if self.use_auto_address:
+                modal = AutoAddressInvoiceModal(network=item["network"], prefill=prefill)
+            else:
+                prefill["receiving_address"] = item["receiving_address"]
+                modal = InvoiceModal(network=item["network"], prefill=prefill)
             await interaction.response.send_modal(modal)
 
 
 class HistorySelectView(discord.ui.View):
-    def __init__(self, history_items: List[dict]):
+    def __init__(self, history_items: List[dict], use_auto_address: bool = True):
         super().__init__(timeout=300)
-        self.add_item(HistorySelect(history_items))
+        self.add_item(HistorySelect(history_items, use_auto_address=use_auto_address))
 
 
 class PaymentCheckView(discord.ui.View):

@@ -37,6 +37,9 @@ class Invoice(BaseModel):
     created_at: datetime = Field(default_factory=datetime.utcnow)
     paid_at: Optional[datetime] = None
     transaction_hash: Optional[str] = None
+    solana_owner_address: Optional[str] = None
+    created_at_block: Optional[str] = None
+    invoice_index: Optional[int] = None
 
 
 class InvoiceResponse(BaseModel):
@@ -51,6 +54,9 @@ class InvoiceResponse(BaseModel):
     created_at: datetime
     paid_at: Optional[datetime]
     transaction_hash: Optional[str]
+    solana_owner_address: Optional[str] = None
+    created_at_block: Optional[str] = None
+    invoice_index: Optional[int] = None
 
 
 class PaymentUpdate(BaseModel):

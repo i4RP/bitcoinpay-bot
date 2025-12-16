@@ -19,7 +19,8 @@ from app.services import (
     get_network_display_name,
     get_usdc_contract_address
 )
-from app.blockchain import check_payment, simulate_payment_received
+from app.blockchain import check_payment, simulate_payment_received, get_current_block_number
+from app.wallet import address_manager
 
 app = FastAPI(title="BitcoinPay API", version="1.0.0")
 
@@ -216,3 +217,80 @@ async def get_receipt(invoice_id: str):
 @app.get("/history/{creator_id}", response_model=List[HistoryItem])
 async def get_creator_history(creator_id: str):
     return storage.get_history_for_creator(creator_id)
+
+
+@app.post("/invoices/generate-address")
+async def generate_invoice_address(network: str, invoice_id: str):
+    """
+    Generate a unique receiving address for an invoice using HD wallet derivation.
+    """
+    if network not in ["solana", "polygon"]:
+        raise HTTPException(status_code=400, detail="Invalid network. Must be 'solana' or 'polygon'")
+    
+    address_info = address_manager.generate_address_for_invoice(invoice_id, network)
+    
+    result = {
+        "invoice_id": invoice_id,
+        "network": network,
+        "receiving_address": address_info["receiving_address"],
+    }
+    
+    if network == "solana":
+        result["owner_address"] = address_info.get("owner_address")
+        result["usdc_ata"] = address_info.get("usdc_ata")
+    
+    return result
+
+
+@app.post("/invoices/create-with-address")
+async def create_invoice_with_generated_address(
+    creator_id: str,
+    recipient_name: str,
+    description: str,
+    amount: float,
+    network: str
+):
+    """
+    Create an invoice with an automatically generated unique receiving address using HD wallet.
+    """
+    if network not in ["solana", "polygon"]:
+        raise HTTPException(status_code=400, detail="Invalid network. Must be 'solana' or 'polygon'")
+    
+    invoice_id = str(__import__('uuid').uuid4())
+    
+    address_info = address_manager.generate_address_for_invoice(invoice_id, network)
+    
+    receiving_address = address_info["receiving_address"]
+    
+    created_at_block = None
+    if network == "polygon":
+        created_at_block = await get_current_block_number("polygon")
+    
+    solana_owner_address = None
+    if network == "solana":
+        solana_owner_address = address_info.get("owner_address")
+    
+    invoice = Invoice(
+        id=invoice_id,
+        creator_id=creator_id,
+        recipient_name=recipient_name,
+        description=description,
+        amount=amount,
+        network=NetworkType(network),
+        receiving_address=receiving_address,
+        solana_owner_address=solana_owner_address,
+        created_at_block=created_at_block
+    )
+    
+    created = storage.create_invoice(invoice)
+    
+    return {
+        "invoice": InvoiceResponse(**created.model_dump()),
+        "payment_info": {
+            "receiving_address": receiving_address,
+            "amount": amount,
+            "network": get_network_display_name(network),
+            "token": "USDC",
+            "usdc_contract": get_usdc_contract_address(network)
+        }
+    }
